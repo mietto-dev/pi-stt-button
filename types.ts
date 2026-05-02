@@ -9,8 +9,13 @@ export interface RecordingResult {
 	stoppedAt: number;
 }
 
+export interface RecorderStartOptions {
+	onSilence?: () => void;
+	onDebug?: (line: string) => void;
+}
+
 export interface Recorder {
-	start(): Promise<{ audioFile: string; startedAt: number }>;
+	start(options?: RecorderStartOptions): Promise<{ audioFile: string; startedAt: number }>;
 	stop(): Promise<RecordingResult>;
 	cancel(): Promise<void>;
 	isRecording(): boolean;

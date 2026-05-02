@@ -2,10 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Recorder, RecordingResult } from "./types.js";
+import type { Recorder, RecorderStartOptions, RecordingResult } from "./types.js";
 
 const SAMPLE_RATE = "16000";
 const CHANNELS = "1";
+const SILENCE_DURATION_SECONDS = "1.2";
+const SILENCE_NOISE_LEVEL = "-45dB";
 
 export class FfmpegRecorder implements Recorder {
 	private process?: ChildProcessWithoutNullStreams;
@@ -13,6 +15,11 @@ export class FfmpegRecorder implements Recorder {
 	private workDir?: string;
 	private startedAt?: number;
 	private stopping = false;
+	private stderrBuffer = "";
+	private sawSpeech = false;
+	private silenceTriggered = false;
+	private onSilence?: () => void;
+	private onDebug?: (line: string) => void;
 
 	constructor(private readonly ffmpegPath = "ffmpeg") {}
 
@@ -20,7 +27,7 @@ export class FfmpegRecorder implements Recorder {
 		return Boolean(this.process && !this.process.killed);
 	}
 
-	async start(): Promise<{ audioFile: string; startedAt: number }> {
+	async start(options?: RecorderStartOptions): Promise<{ audioFile: string; startedAt: number }> {
 		if (this.process) throw new Error("Recording already in progress");
 
 		const workDir = await mkdtemp(join(tmpdir(), "pi-stt-"));
@@ -31,9 +38,17 @@ export class FfmpegRecorder implements Recorder {
 			stdio: ["ignore", "ignore", "pipe"],
 		});
 
+		this.stderrBuffer = "";
+		this.sawSpeech = false;
+		this.silenceTriggered = false;
+		this.onSilence = options?.onSilence;
+		this.onDebug = options?.onDebug;
+
 		let stderr = "";
 		child.stderr.on("data", (chunk) => {
-			stderr += chunk.toString();
+			const text = chunk.toString();
+			stderr += text;
+			this.handleStderr(text);
 		});
 
 		await new Promise<void>((resolve, reject) => {
@@ -120,18 +135,49 @@ export class FfmpegRecorder implements Recorder {
 		this.audioFile = undefined;
 		this.workDir = undefined;
 		this.stopping = false;
+		this.stderrBuffer = "";
+		this.sawSpeech = false;
+		this.silenceTriggered = false;
+		this.onSilence = undefined;
+		this.onDebug = undefined;
 	}
 
 	private async cleanupFiles(workDir: string): Promise<void> {
 		await rm(workDir, { recursive: true, force: true });
 	}
 
+	private handleStderr(chunk: string): void {
+		this.stderrBuffer += chunk;
+		const lines = this.stderrBuffer.split(/\r?\n/);
+		this.stderrBuffer = lines.pop() ?? "";
+
+		for (const line of lines) {
+			this.handleLogLine(line.trim());
+		}
+	}
+
+	private handleLogLine(line: string): void {
+		if (!line) return;
+		if (line.includes("silence_")) {
+			queueMicrotask(() => this.onDebug?.(`[ffmpeg] ${line}`));
+		}
+		if (line.includes("silence_end:")) {
+			this.sawSpeech = true;
+			return;
+		}
+		if (line.includes("silence_start:") && this.sawSpeech && !this.silenceTriggered) {
+			this.silenceTriggered = true;
+			queueMicrotask(() => this.onSilence?.());
+		}
+	}
+
 	private buildArgs(audioFile: string): string[] {
 		if (process.platform === "darwin") {
 			return [
 				"-hide_banner",
+				"-nostats",
 				"-loglevel",
-				"error",
+				"info",
 				"-f",
 				"avfoundation",
 				"-i",
@@ -140,6 +186,8 @@ export class FfmpegRecorder implements Recorder {
 				CHANNELS,
 				"-ar",
 				SAMPLE_RATE,
+				"-af",
+				`silencedetect=noise=${SILENCE_NOISE_LEVEL}:d=${SILENCE_DURATION_SECONDS}`,
 				"-y",
 				audioFile,
 			];
@@ -151,8 +199,9 @@ export class FfmpegRecorder implements Recorder {
 
 		return [
 			"-hide_banner",
+			"-nostats",
 			"-loglevel",
-			"error",
+			"info",
 			"-f",
 			"pulse",
 			"-i",
@@ -161,6 +210,8 @@ export class FfmpegRecorder implements Recorder {
 			CHANNELS,
 			"-ar",
 			SAMPLE_RATE,
+			"-af",
+			`silencedetect=noise=${SILENCE_NOISE_LEVEL}:d=${SILENCE_DURATION_SECONDS}`,
 			"-y",
 			audioFile,
 		];
