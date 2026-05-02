@@ -15,12 +15,12 @@ export default function (pi: ExtensionAPI) {
 	const recorder = new FfmpegRecorder(FFMPEG_PATH);
 	let state: SpeechState = { kind: "idle" };
 	let activeTui: TUI | undefined;
-	let editor: SpeechToTextEditor | undefined;
+	let currentEditor: SpeechToTextEditor | undefined;
 	const startupTimers = new Set<ReturnType<typeof setTimeout>>();
 	let debugNotifyCount = 0;
 
 	const syncEditorState = () => {
-		editor?.setState(state.kind);
+		currentEditor?.setState(state.kind);
 		activeTui?.requestRender();
 	};
 
@@ -32,11 +32,12 @@ export default function (pi: ExtensionAPI) {
 	const installEditor = (ctx: ExtensionContext) => {
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			activeTui = tui;
-			editor = new SpeechToTextEditor(tui, theme, keybindings, {
+			currentEditor?.dispose?.();
+			currentEditor = new SpeechToTextEditor(tui, theme, keybindings, {
 				initialState: state.kind,
 				onToggle: () => toggleRecording(ctx),
 			});
-			return editor;
+			return currentEditor;
 		});
 		syncEditorState();
 	};
@@ -147,7 +148,7 @@ export default function (pi: ExtensionAPI) {
 		clearStartupTimers();
 		installEditor(ctx);
 		queueMicrotask(() => installEditor(ctx));
-		for (const delay of [0, 50, 250, 1000]) {
+		for (const delay of [50, 250, 1000]) {
 			const timer = setTimeout(() => {
 				startupTimers.delete(timer);
 				installEditor(ctx);
@@ -166,8 +167,8 @@ export default function (pi: ExtensionAPI) {
 			await cleanupAudioFile(state.audioFile).catch(() => undefined);
 		}
 		state = { kind: "idle" };
-		editor?.dispose?.();
-		editor = undefined;
+		currentEditor?.dispose?.();
+		currentEditor = undefined;
 		activeTui = undefined;
 	});
 
