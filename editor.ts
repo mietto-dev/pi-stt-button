@@ -14,6 +14,7 @@ type MouseEvent = {
 type SpeechToTextEditorOptions = {
 	initialState: ButtonState;
 	onToggle: () => Promise<void> | void;
+	onDebug?: (message: string) => void;
 };
 
 const BUTTON_WIDTH = 7;
@@ -24,6 +25,7 @@ const DISABLE_MOUSE = "\x1b[?1000l\x1b[?1006l";
 export class SpeechToTextEditor extends CustomEditor {
 	private buttonState: ButtonState;
 	private readonly onToggle: () => Promise<void> | void;
+	private readonly onDebug?: (message: string) => void;
 	private inputCleanup: (() => void) | null = null;
 	private lastRenderedWidth = 0;
 	private lastRenderedHeight = 0;
@@ -32,6 +34,7 @@ export class SpeechToTextEditor extends CustomEditor {
 		super(tui, theme, keybindings, { paddingX: 1 });
 		this.buttonState = options.initialState;
 		this.onToggle = options.onToggle;
+		this.onDebug = options.onDebug;
 		this.inputCleanup = tui.addInputListener((data: string) => this.handleGlobalInput(data));
 		this.tui.terminal.write(ENABLE_MOUSE);
 	}
@@ -48,6 +51,7 @@ export class SpeechToTextEditor extends CustomEditor {
 	}
 
 	setState(state: ButtonState): void {
+		this.onDebug?.(`editor.setState(${state})`);
 		this.buttonState = state;
 		this.invalidate();
 		this.tui.requestRender();
@@ -98,6 +102,7 @@ export class SpeechToTextEditor extends CustomEditor {
 		if (!mouse) return undefined;
 		if (!isPrimaryMouseButton(mouse.button) || mouse.kind !== "press") return undefined;
 		if (!this.contains(mouse.col, mouse.row)) return undefined;
+		this.onDebug?.(`editor.click(state=${this.buttonState}, col=${mouse.col}, row=${mouse.row})`);
 		if (this.buttonState === "transcribing") return { consume: true };
 		void this.onToggle();
 		return { consume: true };

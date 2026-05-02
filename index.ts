@@ -16,10 +16,19 @@ export default function (pi: ExtensionAPI) {
 	let state: SpeechState = { kind: "idle" };
 	let activeTui: TUI | undefined;
 	let currentEditor: SpeechToTextEditor | undefined;
+	let startupInputCleanup: (() => void) | undefined;
+	let didReinstallAfterFirstInput = false;
 	const startupTimers = new Set<ReturnType<typeof setTimeout>>();
 	let debugNotifyCount = 0;
+	let installSeq = 0;
 
-	const syncEditorState = () => {
+	const debug = (ctx: ExtensionContext, message: string) => {
+		if (!ctx.hasUI) return;
+		ctx.ui.notify(`[stt] ${message}`, "info");
+	};
+
+	const syncEditorState = (ctx?: ExtensionContext) => {
+		if (ctx) debug(ctx, `syncEditorState(${state.kind})`);
 		currentEditor?.setState(state.kind);
 		activeTui?.requestRender();
 	};
@@ -29,17 +38,47 @@ export default function (pi: ExtensionAPI) {
 		startupTimers.clear();
 	};
 
+	const clearStartupInputListener = () => {
+		startupInputCleanup?.();
+		startupInputCleanup = undefined;
+		didReinstallAfterFirstInput = false;
+	};
+
+	const scheduleInstall = (ctx: ExtensionContext, delay: number) => {
+		const timer = setTimeout(() => {
+			startupTimers.delete(timer);
+			debug(ctx, `install timer fired @${delay}ms`);
+			installEditor(ctx);
+		}, delay);
+		startupTimers.add(timer);
+	};
+
 	const installEditor = (ctx: ExtensionContext) => {
+		const installId = ++installSeq;
+		debug(ctx, `installEditor(${installId})`);
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			activeTui = tui;
+			debug(ctx, `factory(${installId})`);
+			if (!startupInputCleanup) {
+				startupInputCleanup = tui.addInputListener((data: string) => {
+					if (!data || didReinstallAfterFirstInput) return undefined;
+					didReinstallAfterFirstInput = true;
+					debug(ctx, `first input seen: ${JSON.stringify(data)}`);
+					scheduleInstall(ctx, 0);
+					scheduleInstall(ctx, 75);
+					scheduleInstall(ctx, 250);
+					return undefined;
+				});
+			}
 			currentEditor?.dispose?.();
 			currentEditor = new SpeechToTextEditor(tui, theme, keybindings, {
 				initialState: state.kind,
 				onToggle: () => toggleRecording(ctx),
+				onDebug: (message) => debug(ctx, `${installId}:${message}`),
 			});
 			return currentEditor;
 		});
-		syncEditorState();
+		syncEditorState(ctx);
 	};
 
 	const ensureCommand = async (command: string) => {
@@ -72,11 +111,11 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const result = await recorder.stop();
 			state = { kind: "transcribing", audioFile: result.audioFile };
-			syncEditorState();
+			syncEditorState(ctx);
 			const transcript = await transcribeWithOpenAI(result.audioFile);
 			await cleanupAudioFile(result.audioFile);
 			state = { kind: "idle" };
-			syncEditorState();
+			syncEditorState(ctx);
 			if (!transcript) {
 				ctx.ui.notify("No speech detected", "warning");
 			} else {
@@ -87,7 +126,7 @@ export default function (pi: ExtensionAPI) {
 			const audioFile = state.kind === "transcribing" ? state.audioFile : state.kind === "recording" ? state.audioFile : undefined;
 			if (audioFile) await cleanupAudioFile(audioFile);
 			state = { kind: "idle" };
-			syncEditorState();
+			syncEditorState(ctx);
 			ctx.ui.notify(error instanceof Error ? error.message : "Speech-to-text failed", "error");
 		}
 	};
@@ -106,7 +145,7 @@ export default function (pi: ExtensionAPI) {
 			},
 		});
 		state = { kind: "recording", startedAt: result.startedAt, audioFile: result.audioFile };
-		syncEditorState();
+		syncEditorState(ctx);
 		ctx.ui.notify("Speech-to-text recording started", "info");
 	};
 
@@ -120,12 +159,13 @@ export default function (pi: ExtensionAPI) {
 		await recorder.cancel();
 		await cleanupAudioFile(audioFile);
 		state = { kind: "idle" };
-		syncEditorState();
+		syncEditorState(ctx);
 		ctx.ui.notify("Speech-to-text recording cancelled", "info");
 	};
 
 	const toggleRecording = async (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
+		debug(ctx, `toggleRecording(state=${state.kind})`);
 		if (state.kind === "transcribing") {
 			ctx.ui.notify("Speech-to-text is already transcribing", "info");
 			return;
@@ -145,20 +185,19 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!ctx.hasUI) return;
+		debug(ctx, "session_start");
 		clearStartupTimers();
+		clearStartupInputListener();
 		installEditor(ctx);
 		queueMicrotask(() => installEditor(ctx));
-		for (const delay of [50, 250, 1000]) {
-			const timer = setTimeout(() => {
-				startupTimers.delete(timer);
-				installEditor(ctx);
-			}, delay);
-			startupTimers.add(timer);
+		for (const delay of [50, 250, 1000, 2500]) {
+			scheduleInstall(ctx, delay);
 		}
 	});
 
 	pi.on("session_shutdown", async () => {
 		clearStartupTimers();
+		clearStartupInputListener();
 		if (state.kind === "recording") {
 			await recorder.cancel().catch(() => undefined);
 			await cleanupAudioFile(state.audioFile).catch(() => undefined);
